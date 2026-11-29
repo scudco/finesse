@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"runtime"
 	"strings"
 	"time"
 
@@ -18,18 +19,76 @@ import (
 // so the 8000-byte NOTIFY limit cannot apply.
 const notifyChannel = "finesse_messages"
 
+// Connection pool bounds. Who uses the pool: each broadcaster's poll
+// goroutine runs one query at a time and holds its connection only while it
+// scans the rows (database/sql releases it when Next returns false, before
+// poll takes b.mu). The seed query in newBroadcaster and replay run under the
+// registry lock, so subscribes add at most one more. Peak demand is therefore
+// active channels + 1 short queries. No caller holds a pooled connection
+// while waiting for a lock or a second connection, so a full pool only queues
+// callers until a poll finishes; it cannot deadlock. The pg_notify listener
+// and setupNotify use their own pgx connections, outside this pool.
+const (
+	// PostgreSQL: every connection is a backend process counted against
+	// max_connections (default 100), which Rails' Puma, job and cable pools
+	// share. Polls are single indexed queries every PollInterval (1s by
+	// default; NOTIFY wakeups between), so 100 busy channels keep well under
+	// one connection busy on average; 10 absorbs notify bursts. Total from
+	// Finesse: at most 10 pooled + 1 LISTEN connection.
+	pgMaxConns = 10
+	// Recycle connections so a failover, DNS change or pooler rebalance is
+	// picked up, and close idle ones so quiet periods give slots back.
+	pgConnMaxLifetime = 30 * time.Minute
+	pgConnMaxIdleTime = 5 * time.Minute
+)
+
+// sqliteMaxConns caps SQLite connections. Finesse only reads; Rails is the
+// single writer, and in WAL mode readers block neither each other nor the
+// writer, so several connections are safe. modernc.org/sqlite runs queries
+// in-process on the calling goroutine, so connections beyond the CPU count
+// add page caches but no throughput. The floor of 4 keeps a replay from
+// queueing behind polls on small machines.
+func sqliteMaxConns() int { return max(4, runtime.GOMAXPROCS(0)) }
+
+// sqlitePragmas apply to every connection the pool opens: busy_timeout is
+// per connection, so a one-off PRAGMA Exec would configure only one of them.
+// modernc.org/sqlite runs busy_timeout before the other _pragma values.
+// WAL lets the Go server read while Rails writes concurrently.
+const sqlitePragmas = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+
 // openDB opens the SolidCable messages database for the configured backend.
 func openDB(cfg Config) (*sql.DB, error) {
 	if cfg.Postgres() {
-		return sql.Open("pgx", cfg.DBURL)
+		db, err := sql.Open("pgx", cfg.DBURL)
+		if err != nil {
+			return nil, err
+		}
+		db.SetMaxOpenConns(pgMaxConns)
+		// Idle = open: Go's default of 2 idle connections closes and reopens
+		// a backend whenever more than 2 channels poll at once.
+		db.SetMaxIdleConns(pgMaxConns)
+		db.SetConnMaxLifetime(pgConnMaxLifetime)
+		db.SetConnMaxIdleTime(pgConnMaxIdleTime)
+		return db, nil
 	}
-	db, err := sql.Open("sqlite", cfg.DBPath)
+	sep := "?"
+	if strings.Contains(cfg.DBPath, "?") {
+		sep = "&" // keep any query parameters the path already carries
+	}
+	db, err := sql.Open("sqlite", cfg.DBPath+sep+sqlitePragmas)
 	if err != nil {
 		return nil, err
 	}
-	// WAL mode lets the Go server read while Rails writes concurrently.
-	if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;"); err != nil {
-		log.Printf("pragma: %v", err)
+	n := sqliteMaxConns()
+	db.SetMaxOpenConns(n)
+	// Idle = open, no lifetime: a local file has no server-side resources to
+	// recycle, and reopening means re-running the pragmas and reparsing the
+	// schema on the 10ms poll path.
+	db.SetMaxIdleConns(n)
+	db.SetConnMaxLifetime(0)
+	// Pragmas now run when a connection opens; surface a failure at startup.
+	if err := db.Ping(); err != nil {
+		log.Printf("sqlite: %v", err)
 	}
 	return db, nil
 }
