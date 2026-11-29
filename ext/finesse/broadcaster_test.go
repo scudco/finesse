@@ -598,7 +598,9 @@ func (g *queryGate) hold(channel string) (entered <-chan struct{}, release func(
 	}
 }
 
-func (g *queryGate) wait(args []driver.NamedValue) {
+// wait blocks a held query until release, or until its context ends, like a
+// query stuck on a dead peer that the driver abandons at the deadline.
+func (g *queryGate) wait(ctx context.Context, args []driver.NamedValue) error {
 	g.mu.Lock()
 	held := false
 	for _, a := range args {
@@ -610,8 +612,13 @@ func (g *queryGate) wait(args []driver.NamedValue) {
 	g.mu.Unlock()
 	if held {
 		entered <- struct{}{}
-		<-release
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
+	return nil
 }
 
 type gatedConnector struct {
@@ -638,7 +645,9 @@ type gatedConn struct {
 }
 
 func (c gatedConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	c.gate.wait(args)
+	if err := c.gate.wait(ctx, args); err != nil {
+		return nil, err
+	}
 	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
 }
 
@@ -799,5 +808,86 @@ func TestFrontier_SettlesIDsSeenTTLAgo(t *testing.T) {
 		if got := f.settled(t0.Add(c.after)); got != c.want {
 			t.Errorf("settled at t0+%s = %d, want %d", c.after, got, c.want)
 		}
+	}
+}
+
+// A poll stuck on a dead database must time out and hand its connection back
+// to a capped pool, and the next poll must deliver.
+func TestBroadcasterRegistry_HungQueryTimesOutAndFreesConnection(t *testing.T) {
+	gate := &queryGate{}
+	db := setupGatedDB(t, gate)
+	db.SetMaxOpenConns(1) // a second query can only run once the first lets go
+	cfg := testConfig()
+	cfg.PollInterval = time.Hour
+	r := newBroadcasterRegistry(db, cfg)
+	r.queryTimeout = 100 * time.Millisecond
+	defer r.stopAll()
+
+	ch, _ := r.subscribe("chat", -1)
+	defer r.unsubscribe("chat", ch)
+	insertMessage(t, db, "chat", "<div>a</div>")
+
+	entered, release := gate.hold("chat")
+	defer release()
+	for i := range 2 {
+		r.wake("chat")
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("poll %d never reached the database: the hung one kept the connection", i+1)
+		}
+	}
+
+	release()
+	r.wake("chat")
+	select {
+	case msgs := <-ch:
+		if len(msgs) != 1 || msgs[0].html != "<div>a</div>" {
+			t.Fatalf("unexpected messages: %+v", msgs)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no delivery after the database came back")
+	}
+}
+
+// A seed that times out must not leave latestID at 0: the next poll would
+// send the channel's whole history to fresh clients. The poll loop re-seeds
+// first.
+func TestBroadcasterRegistry_FailedSeedDoesNotReplayHistory(t *testing.T) {
+	gate := &queryGate{}
+	db := setupGatedDB(t, gate)
+	cfg := testConfig()
+	cfg.PollInterval = time.Hour
+	r := newBroadcasterRegistry(db, cfg)
+	r.queryTimeout = 100 * time.Millisecond
+	defer r.stopAll()
+
+	old := insertMessage(t, db, "chat", "<div>history</div>")
+	_, release := gate.hold("chat")
+	ch, catchup := r.subscribe("chat", -1) // seed times out
+	defer r.unsubscribe("chat", ch)
+	if len(catchup) != 0 {
+		t.Fatalf("expected no catchup, got %+v", catchup)
+	}
+	release()
+
+	r.mu.Lock()
+	b := r.broadcasters["chat"]
+	r.mu.Unlock()
+	r.wake("chat")
+	waitFor(t, func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.latestID == old
+	})
+	insertMessage(t, db, "chat", "<div>new</div>")
+	r.wake("chat")
+	select {
+	case msgs := <-ch:
+		if len(msgs) != 1 || msgs[0].html != "<div>new</div>" {
+			t.Fatalf("expected only the new row, got %+v", msgs)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no delivery after re-seed")
 	}
 }

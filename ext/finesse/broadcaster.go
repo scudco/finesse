@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
@@ -31,6 +32,12 @@ const (
 	// the database stall every channel.
 	gapTTL    = 10 * time.Second
 	gapWindow = 10000
+
+	// queryTimeout bounds every broadcaster query, so a query stuck on a dead
+	// database peer hands its pooled connection back instead of holding it
+	// until TCP keepalive notices. A timed-out poll is retried on the next
+	// tick or wake.
+	queryTimeout = 10 * time.Second
 )
 
 // message is a decoded SSE event ready to send to clients.
@@ -55,7 +62,10 @@ type broadcaster struct {
 
 	// Registry lifecycle, guarded by broadcasterRegistry.mu.
 	refs  int           // clients subscribed or still subscribing
-	ready chan struct{} // closed by start once latestID is seeded
+	ready chan struct{} // closed by start once the poll loop runs
+
+	timeout time.Duration // per query
+	seeded  bool          // latestID came from the table; poll goroutine only once running
 
 	mu       sync.Mutex
 	clients  map[chan []message]struct{}
@@ -72,14 +82,14 @@ type broadcaster struct {
 
 // newBroadcaster returns a seeded, running broadcaster.
 func newBroadcaster(db *sql.DB, channel string, cfg Config) *broadcaster {
-	b := allocBroadcaster(db, channel, cfg, &frontier{ttl: gapTTL})
+	b := allocBroadcaster(db, channel, cfg, &frontier{ttl: gapTTL}, queryTimeout)
 	b.start(cfg)
 	return b
 }
 
 // allocBroadcaster builds a broadcaster without touching the database, so the
 // registry can publish it under its lock and seed it (start) outside.
-func allocBroadcaster(db *sql.DB, channel string, cfg Config, f *frontier) *broadcaster {
+func allocBroadcaster(db *sql.DB, channel string, cfg Config, f *frontier, timeout time.Duration) *broadcaster {
 	return &broadcaster{
 		db:      db,
 		channel: []byte(channel),
@@ -125,16 +135,34 @@ ORDER BY id NULLS FIRST`, cfg.TableName),
 		clients:  make(map[chan []message]struct{}),
 		gaps:     make(map[int64]struct{}),
 		frontier: f,
+		timeout:  timeout,
 	}
 }
 
-// start seeds latestID so fresh connections don't replay history, starts the
-// poll loop and closes ready. Call it once.
+// start seeds latestID, starts the poll loop and closes ready. Call it once.
 func (b *broadcaster) start(cfg Config) {
-	b.db.QueryRow(b.seedQ, b.channel).Scan(&b.latestID)
-	b.floor = b.latestID
+	b.seeded = b.seed()
 	go b.run(cfg)
 	close(b.ready)
+}
+
+// seed sets latestID and floor to the channel's newest id, so fresh
+// connections don't replay history. If it fails, the poll loop retries it
+// before polling: polling from 0 would send the channel's whole history.
+// ponytail: clients that join before a retry succeeds miss rows inserted
+// until it does.
+func (b *broadcaster) seed() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
+	defer cancel()
+	var id int64
+	if err := b.db.QueryRowContext(ctx, b.seedQ, b.channel).Scan(&id); err != nil {
+		log.Printf("broadcaster seed error: %v", err)
+		return false
+	}
+	b.mu.Lock()
+	b.latestID, b.floor = id, id
+	b.mu.Unlock()
+	return true
 }
 
 func (b *broadcaster) run(cfg Config) {
@@ -163,6 +191,11 @@ func (b *broadcaster) wake() {
 }
 
 func (b *broadcaster) poll() {
+	if !b.seeded {
+		if b.seeded = b.seed(); !b.seeded {
+			return
+		}
+	}
 	msgs, err := b.fetch()
 	if err != nil {
 		log.Printf("broadcaster query error: %v", err)
@@ -199,7 +232,9 @@ func (b *broadcaster) fetch() ([]message, error) {
 	if b.postgres {
 		return b.fetchPostgres()
 	}
-	rows, err := b.db.Query(b.pollQuery, b.channel, b.latestID)
+	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
+	defer cancel()
+	rows, err := b.db.QueryContext(ctx, b.pollQuery, b.channel, b.latestID)
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +254,9 @@ func (b *broadcaster) fetchPostgres() ([]message, error) {
 			pending = append(pending, id)
 		}
 	}
-	rows, err := b.db.Query(b.pgQuery, b.channel, b.latestID, pending, int64(gapWindow), settled)
+	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
+	defer cancel()
+	rows, err := b.db.QueryContext(ctx, b.pgQuery, b.channel, b.latestID, pending, int64(gapWindow), settled)
 	if err != nil {
 		return nil, err
 	}
@@ -364,7 +401,9 @@ func (b *broadcaster) subscribe(lastID int64) (chan []message, []message) {
 // replay loads rows in (lastID, floor] from the table, oldest first, keeping
 // the newest replayLimit if there are more. Caller holds b.mu.
 func (b *broadcaster) replay(lastID int64) []message {
-	rows, err := b.db.Query(b.replayQ, b.channel, lastID, b.floor, replayLimit)
+	ctx, cancel := context.WithTimeout(context.Background(), b.timeout)
+	defer cancel()
+	rows, err := b.db.QueryContext(ctx, b.replayQ, b.channel, lastID, b.floor, replayLimit)
 	if err != nil {
 		log.Printf("replay query error: %v", err)
 		return nil
@@ -404,12 +443,21 @@ func (b *broadcaster) stop() {
 //   - Only the unsubscribe that takes refs to 0 while the broadcaster is
 //     still in the map removes and stops it; stopAll empties the map first,
 //     so each broadcaster is stopped exactly once.
+//
+// Under a capped connection pool this cannot deadlock. mu and the frontier's
+// mu are leaves: held for a few map or slice operations, never across a query
+// or another lock. A joiner holds b.mu while it waits for a connection to
+// replay, but nothing waits for b.mu while holding a connection: poll closes
+// its rows before taking b.mu, seed releases its connection first. No
+// goroutine holds two connections. Every query carries queryTimeout, so a
+// hung one gives its connection back.
 type broadcasterRegistry struct {
 	mu           sync.Mutex
 	broadcasters map[string]*broadcaster
 	db           *sql.DB
 	cfg          Config
 	frontier     *frontier
+	queryTimeout time.Duration
 }
 
 func newBroadcasterRegistry(db *sql.DB, cfg Config) *broadcasterRegistry {
@@ -418,6 +466,7 @@ func newBroadcasterRegistry(db *sql.DB, cfg Config) *broadcasterRegistry {
 		db:           db,
 		cfg:          cfg,
 		frontier:     &frontier{ttl: gapTTL},
+		queryTimeout: queryTimeout,
 	}
 }
 
@@ -438,7 +487,7 @@ func (r *broadcasterRegistry) subscribe(channel string, lastID int64) (chan []me
 	r.mu.Lock()
 	b, ok := r.broadcasters[channel]
 	if !ok {
-		b = allocBroadcaster(r.db, channel, r.cfg, r.frontier)
+		b = allocBroadcaster(r.db, channel, r.cfg, r.frontier, r.queryTimeout)
 		r.broadcasters[channel] = b
 	}
 	b.refs++
