@@ -54,10 +54,7 @@ func main() {
 	})
 
 	addr := fmt.Sprintf("%s:%d", cfg.Bind, cfg.Port)
-	srv := &http.Server{
-		Addr:    addr,
-		Handler: mux,
-	}
+	srv := newServer(addr, mux)
 	// Graceful shutdown on SIGINT/SIGTERM.
 	done := make(chan os.Signal, 1)
 	signal.Notify(done, os.Interrupt, syscall.SIGTERM)
@@ -80,6 +77,24 @@ func main() {
 	// Streams are closed; now the broadcasters can stop.
 	registry.stopAll()
 	log.Println("stopped")
+}
+
+// newServer builds the HTTP server. Only the phases before and between
+// requests are bounded: SSE streams are long-lived, so ReadTimeout and
+// WriteTimeout stay unset. WriteTimeout would cut every stream at that age,
+// and ReadTimeout would expire the connection's read deadline mid-stream,
+// which cancels the request context and ends the stream.
+// ReadHeaderTimeout caps how long a client may take to send its headers
+// (Slowloris). IdleTimeout applies only to a keep-alive connection waiting for
+// its next request, never to a running handler; it sits above the 90s idle
+// timeout of Go's http.Transport so a proxy closes its idle connections first.
+func newServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 }
 
 // drain stops accepting connections, then gives open SSE streams up to timeout

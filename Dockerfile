@@ -15,5 +15,8 @@ FROM scratch
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /finesse /finesse
 ENV BINDING=0.0.0.0
+# Non-root by default. With SQLite, run as the Rails app's user instead
+# (docker run --user 1000:1000); see "SQLite" under the Kamal accessory docs.
+USER 65532:65532
 EXPOSE 4000
 ENTRYPOINT ["/finesse"]
