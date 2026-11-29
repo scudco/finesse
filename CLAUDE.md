@@ -46,7 +46,7 @@ Always use `bundle exec` — Ruby tests spawn subprocesses that need the gem's l
 
 `bundle exec rake ci` is the gate: a change is done when it passes. The Ruby tests print `warning: method redefined; discarding old signed_stream_verifier_key` (two tests stub Turbo); it is harmless.
 
-The `TestPostgres_*` end-to-end tests skip unless `FINESSE_TEST_PG_URL` points at a PostgreSQL 14+; it is unset locally and in CI. Changes to the Postgres path (`store.go`, `broadcaster.go`) are therefore not fully verified by the gate — say so in the PR.
+The `TestPostgres_*` end-to-end tests skip unless `FINESSE_TEST_PG_URL` points at a PostgreSQL 14+. CI sets it against a `postgres:14` service, so the gate on the PR covers the Postgres path (`store.go`, `broadcaster.go`). Locally it is unset (this machine has no PostgreSQL) and they skip — say in the PR when a Postgres change was only verified in CI.
 
 Release tasks are maintainer-only; agents never run them: `rake release_gem[VERSION]` (bumps version, commits, tags, pushes, creates a GitHub release), `rake release` (Bundler: tags and pushes the gem to rubygems.org), and `rake build` / `rake build:all` (cross-compile and package release artifacts).
 
