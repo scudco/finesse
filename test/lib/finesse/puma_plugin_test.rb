@@ -18,6 +18,44 @@ class TestPumaPlugin < Minitest::Test
     end
   end
 
+  def test_build_config_passes_postgres_dsn_in_env_not_args
+    with_database_yml('development' => { 'cable' => pg_cable_config }) do
+      config = build_config('FINESSE_SIGNING_KEY' => 'deadbeef')
+
+      assert_equal 'dbname=app_cable host=db.internal user=app password=hunter2', config[:env]['FINESSE_DB_URL']
+      refute(config[:args].any? { |arg| arg.include?('hunter2') }, "DSN leaked into argv: #{config[:args]}")
+      refute_includes config[:args], '--db-url'
+      refute_includes config[:args], '--db-path'
+    end
+  end
+
+  def test_env_db_url_takes_precedence_over_database_yml
+    with_database_yml('development' => { 'cable' => { 'database' => 'storage/dev_cable.sqlite3' } }) do
+      config = build_config('FINESSE_SIGNING_KEY' => 'deadbeef', 'FINESSE_DB_URL' => 'dbname=from_env')
+
+      assert_equal 'dbname=from_env', config[:env]['FINESSE_DB_URL']
+      refute_includes config[:args], '--db-path'
+    end
+  end
+
+  def test_spawned_child_gets_dsn_in_env_not_argv
+    with_database_yml('development' => { 'cable' => pg_cable_config }) do
+      argv, env = spawn_fake_child(build_config('FINESSE_SIGNING_KEY' => 'deadbeef'))
+
+      assert_equal 'FINESSE_DB_URL=dbname=app_cable host=db.internal user=app password=hunter2', env
+      refute_includes argv, 'hunter2'
+    end
+  end
+
+  # The Go server can take its drain timeout plus 2s to flush closed streams
+  # before it exits; SIGKILL any sooner and it dies mid-drain.
+  def test_drain_timeout_finishes_before_sigkill
+    config = build_config('FINESSE_SIGNING_KEY' => 'deadbeef')
+    drain = Integer(flag_value(config[:args], '--drain-timeout').delete_suffix('s'))
+
+    assert_operator Finesse::PumaPlugin::TERM_GRACE, :>, drain + 2
+  end
+
   def test_build_config_passes_port_from_env
     config = build_config('FINESSE_SIGNING_KEY' => 'deadbeef', 'FINESSE_PORT' => '4477')
 
@@ -89,9 +127,35 @@ class TestPumaPlugin < Minitest::Test
 
   private
 
+  def pg_cable_config
+    { 'adapter' => 'postgresql', 'database' => 'app_cable', 'host' => 'db.internal',
+      'username' => 'app', 'password' => 'hunter2' }
+  end
+
+  # Spawns a fake binary the way the plugin spawns the real one and returns
+  # the argv and FINESSE_DB_URL it saw.
+  def spawn_fake_child(config)
+    Dir.mktmpdir do |dir|
+      out = File.join(dir, 'out')
+      log_writer = Class.new { def log(_message) = nil }.new
+      plugin = Finesse::PumaPlugin.new(Struct.new(:log_writer).new(log_writer))
+      plugin.instance_variable_set(:@config, config)
+      plugin.instance_variable_set(:@executable, write_fake_binary(dir, out))
+      Process.wait(plugin.send(:spawn_child))
+      File.read(out).lines(chomp: true)
+    end
+  end
+
+  def write_fake_binary(dir, out)
+    path = File.join(dir, 'finesse')
+    File.write(path, "#!/bin/sh\necho \"$@\" > #{out}\necho \"FINESSE_DB_URL=$FINESSE_DB_URL\" >> #{out}\n")
+    FileUtils.chmod(0o755, path)
+    path
+  end
+
   def build_config(env, logs = [])
     log = ->(msg) { logs << msg }
-    # Platforms.cable_db_args reads RAILS_ENV from the real ENV; pin it for isolation.
+    # Platforms reads RAILS_ENV from the real ENV; pin it for isolation.
     with_env('RAILS_ENV' => nil) { Finesse::PumaPlugin.build_config(env, log: log) }
   end
 

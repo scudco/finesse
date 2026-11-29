@@ -7,6 +7,13 @@ module Finesse
   # kept apart from the lifecycle class so both stay small and testable.
   module PumaPluginConfig
     DEFAULT_DEV_ORIGIN = 'http://localhost:3000'
+    # --drain-timeout for the child, in seconds. Short on purpose: stop_child
+    # blocks Puma's stop and restart until the child exits, the drain closes
+    # the listener at once (so on restart no new stream connects until the
+    # replacement starts), and the whole shutdown has to fit the host's stop
+    # timeout (10s for a plain `docker stop`). Clients lose nothing to a
+    # short drain: they reconnect and resume with Last-Event-ID.
+    DRAIN_TIMEOUT = 3
 
     module_function
 
@@ -21,7 +28,15 @@ module Finesse
         log.call('finesse: FINESSE_ALLOW_ORIGIN is not set outside development; not starting SSE server')
         return nil
       end
-      { env: { 'FINESSE_SIGNING_KEY' => key }, args: build_args(env, origins) }
+      db = db_launch(env)
+      { env: { 'FINESSE_SIGNING_KEY' => key }.merge(db[:env]), args: db[:args] + build_args(env, origins) }
+    end
+
+    # An operator-set FINESSE_DB_URL wins over config/database.yml, as an
+    # operator-set FINESSE_SIGNING_KEY wins over derivation.
+    def db_launch(env)
+      url = env['FINESSE_DB_URL'].to_s
+      url.empty? ? Platforms.cable_db_launch : { env: { 'FINESSE_DB_URL' => url }, args: [] }
     end
 
     def resolve_signing_key(env, log)
@@ -43,7 +58,7 @@ module Finesse
     end
 
     def build_args(env, origins)
-      args = Platforms.cable_db_args
+      args = ['--drain-timeout', "#{DRAIN_TIMEOUT}s"]
       origins.each { |origin| args.push('--allow-origin', origin) }
       port = env['FINESSE_PORT'].to_s
       args.push('--port', port) unless port.empty?
@@ -60,7 +75,11 @@ module Finesse
   # waitpid races surface as ECHILD/ESRCH, which both sides rescue.
   class PumaPlugin
     RESPAWN_DELAY = 1
-    TERM_GRACE = 5
+    # Longest a TERMed child can take to exit cleanly: the drain, then up to
+    # 2s for handlers to flush (the final srv.Shutdown in main.go's drain),
+    # then stopping broadcasters and closing the db, for which 1s is margin.
+    # Only after that does reap SIGKILL it.
+    TERM_GRACE = PumaPluginConfig::DRAIN_TIMEOUT + 2 + 1
 
     def self.build_config(env = ENV, log: ->(msg) { warn msg })
       PumaPluginConfig.build_config(env, log: log)

@@ -48,15 +48,16 @@ module Finesse
         exe
       end
 
-      # CLI args locating the cable database: --db-url when a URL is
-      # configured, else --db-path from config/database.yml.
-      # Returns an empty array when neither resolves.
-      def cable_db_args
+      # Child env and args locating the cable database: a PostgreSQL DSN goes
+      # in FINESSE_DB_URL, never argv (any local user can read argv through
+      # ps or /proc/<pid>/cmdline, and the DSN can hold the password); a SQLite
+      # path goes in --db-path. Both are empty when neither resolves.
+      def cable_db_launch
         url = cable_db_url
-        return ['--db-url', url] unless url.nil? || url.empty?
+        return { env: { 'FINESSE_DB_URL' => url }, args: [] } unless url.nil? || url.empty?
 
         path = cable_db_path
-        path ? ['--db-path', path] : []
+        { env: {}, args: path ? ['--db-path', path] : [] }
       end
 
       # Resolve the cable database section from config/database.yml.

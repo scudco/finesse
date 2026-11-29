@@ -80,7 +80,7 @@ Finesse supports **SolidCable on SQLite or PostgreSQL (14+)**. Your Rails app ne
 - **[SolidCable](https://github.com/rails/solid_cable)** as your ActionCable adapter, with a `cable:` database configured in `config/database.yml`
 - **[turbo-rails](https://github.com/hotwired/turbo-rails)** (>= 2.0) — Finesse uses Turbo's signed stream tokens for authentication
 
-Finesse picks the backend from the cable database's `adapter` in `config/database.yml`: SQLite configs use `--db-path`, PostgreSQL configs use `--db-url`. The Puma plugin and `bundle exec finesse` resolve it the same way.
+Finesse picks the backend from the cable database's `adapter` in `config/database.yml`: SQLite configs pass `--db-path`, PostgreSQL configs pass the connection string in the `FINESSE_DB_URL` environment variable, which keeps the password out of `ps`. The Puma plugin and `bundle exec finesse` resolve it the same way.
 
 SolidCable 4.1 writes broadcasts from a background thread. A short-lived process such as `bin/rails runner` can exit before the row is written, and that broadcast never reaches Finesse (or ActionCable). Broadcasts from requests, jobs, and the console are fine; in a script, `sleep 0.5` after the last broadcast.
 
@@ -146,7 +146,7 @@ Rails app ──broadcast_append_to──> SolidCable ──INSERT──> databa
 
 Finesse watches the `solid_cable_messages` table for new rows and streams them as SSE events to connected browsers. On SQLite it polls every 10ms and uses WAL mode for concurrent reads alongside Rails writes.
 
-On PostgreSQL (`--db-url`), Finesse installs an `AFTER INSERT` trigger at boot that `pg_notify`s each new row's channel name. The matching broadcaster wakes and fetches rows at once, so delivery is near-instant; the poll ticker (default 1s) only backstops notifications missed while reconnecting. The NOTIFY payload carries only the channel name, never the message, so the 8KB NOTIFY limit does not apply. Requires PostgreSQL 14+ (`CREATE OR REPLACE TRIGGER`); if the database user cannot create triggers, Finesse logs a warning and falls back to pure polling.
+On PostgreSQL (`FINESSE_DB_URL` or `--db-url`), Finesse installs an `AFTER INSERT` trigger at boot that `pg_notify`s each new row's channel name. The matching broadcaster wakes and fetches rows at once, so delivery is near-instant; the poll ticker (default 1s) only backstops notifications missed while reconnecting. The NOTIFY payload carries only the channel name, never the message, so the 8KB NOTIFY limit does not apply. Requires PostgreSQL 14+ (`CREATE OR REPLACE TRIGGER`); if the database user cannot create triggers, Finesse logs a warning and falls back to pure polling.
 
 Reconnecting clients send `Last-Event-ID` and get every message they missed. Recent ones come from a 200-message memory buffer per channel. Anything older, including after the last client left, after a restart, or after a long disconnect, is read back from the table (the newest 1000 rows, within SolidCable's `message_retention`).
 
@@ -170,7 +170,7 @@ Key design choices:
 |------|---------|-------------|
 | `--port` | `4000` | HTTP listen port |
 | `--db-path` | auto from `config/database.yml` | Path to SolidCable SQLite database |
-| `--db-url` | auto from `config/database.yml` | PostgreSQL connection URL or DSN (selects the PostgreSQL backend) |
+| `--db-url` | `FINESSE_DB_URL` | PostgreSQL connection URL or DSN (selects the PostgreSQL backend). Overrides `FINESSE_DB_URL`. Prefer the env var: any local user can read command-line arguments with `ps` |
 | `--table-name` | `solid_cable_messages` | SolidCable messages table name |
 | `--poll-interval` | `10` SQLite / `1000` PostgreSQL | Database poll interval (integer, milliseconds) |
 | `--allow-origin` | *(required)* | `Access-Control-Allow-Origin` header value |
@@ -178,12 +178,17 @@ Key design choices:
 | `--retry` | `2000` | Reconnect delay (milliseconds) sent to `EventSource` as `retry:` when a stream starts. `0` omits it |
 | `--drain-timeout` | `25s` | On SIGTERM/SIGINT, how long open streams stay alive before they close. Browsers then reconnect and resume with `Last-Event-ID`. A second signal exits immediately |
 
+**Stop timeouts.** After SIGTERM, Finesse can take `--drain-timeout` plus about 2 seconds to exit, so whatever stops it must wait at least that long before sending SIGKILL. systemd waits 90 seconds by default (`TimeoutStopSec`), which covers the generated unit. `docker stop` waits 10 seconds: raise it with `--stop-timeout` (see the [Kamal accessory](#kamal-accessory-no-rails-in-the-container) example) or lower `--drain-timeout`. A Kamal role behind kamal-proxy is also stopped with Docker's 10 seconds, but first kamal-proxy drains the old container for Kamal's `drain_timeout` (30 seconds by default) and then cancels the streams still open, so Finesse has nothing left to drain.
+
+The Puma plugin runs Finesse with `--drain-timeout 3s` and sends SIGKILL only after 6 seconds. Puma waits for Finesse to exit before it stops or restarts, and a restarted Finesse can't listen until the old one is gone, so a long drain there would only delay the restart. Browsers reconnect and resume with `Last-Event-ID` either way.
+
 ## Environment Variables
 
 | Variable | Description |
 |----------|-------------|
 | `FINESSE_SIGNING_KEY` | Hex-encoded HMAC key for signed stream verification. The Puma plugin and `bundle exec finesse` derive it from Rails when unset |
 | `FINESSE_SIGNING_KEYS` | Comma-separated hex keys, all accepted for verification alongside `FINESSE_SIGNING_KEY`. Use it to rotate keys: add the new key, deploy, then retire the old one |
+| `FINESSE_DB_URL` | PostgreSQL connection URL or DSN; selects the PostgreSQL backend. Used unless `--db-url` or `--db-path` is given. The Puma plugin and `bundle exec finesse` set it from `config/database.yml` when unset |
 | `BINDING` | Bind address (default: `127.0.0.1`) |
 | `FINESSE_ALLOW_ORIGIN` | Puma plugin only: comma-separated allowed origins. Defaults to `http://localhost:3000` when `RAILS_ENV`/`RACK_ENV` is development or unset; required otherwise |
 | `FINESSE_URL` | Default for `config.finesse.url`, the public URL `finesse_stream_from` points browsers at (default `http://localhost:$FINESSE_PORT`) |
@@ -384,7 +389,7 @@ FINESSE_SIGNING_KEY=$(RAILS_ENV=production bin/rails finesse:signing_key)
 
 **SQLite.** Finesse reads the same file Rails writes, so the accessory needs the same storage as the web container, on the same host. Kamal's default Rails `deploy.yml` mounts a named volume for this (`"yourapp_storage:/rails/storage"`). Mount the same volume in the accessory, as above, and point `--db-path` at the cable database inside it. The `host:` must be a server that also runs `web`.
 
-**PostgreSQL.** There is no file to share. Drop the volume and `--db-path`, and pass `--db-url`. The Go driver (pgx) fills anything missing from the URL from the standard `PG*` environment variables ([pgx `ParseConfig`](https://pkg.go.dev/github.com/jackc/pgx/v5/pgconn#ParseConfig)), so keep the password out of `deploy.yml` by sending it as a secret:
+**PostgreSQL.** There is no file to share. Drop the volume and `--db-path`, and pass the connection string as a `FINESSE_DB_URL` secret, or as `--db-url` in `cmd`. The Go driver (pgx) fills anything missing from the connection string from the standard `PG*` environment variables ([pgx `ParseConfig`](https://pkg.go.dev/github.com/jackc/pgx/v5/pgconn#ParseConfig)), so with `--db-url` keep the password out of `deploy.yml` and the process list by sending it as a secret:
 
 ```yaml
     cmd: --allow-origin https://yourapp.com --db-url "host=db.internal dbname=yourapp_cable user=yourapp sslmode=verify-full"

@@ -6,9 +6,15 @@ require_relative '../lib/finesse/platforms'
 
 args = ARGV.dup
 
-# If --db-path/--db-url wasn't explicitly provided, resolve from config/database.yml
+# Unless the command line (--db-path/--db-url) or FINESSE_DB_URL already
+# locates the database, resolve it from config/database.yml. A PostgreSQL DSN
+# goes in FINESSE_DB_URL, not argv, so its password stays out of ps.
 db_flag = args.any? { |a| a.start_with?('--db-path', '--db-url') }
-args.unshift(*Finesse::Platforms.cable_db_args) unless db_flag
+if !db_flag && ENV['FINESSE_DB_URL'].to_s.empty?
+  db = Finesse::Platforms.cable_db_launch
+  ENV.update(db[:env])
+  args.unshift(*db[:args])
+end
 
 # Derive FINESSE_SIGNING_KEY via Rails if not already set.
 if ENV['FINESSE_SIGNING_KEY'].nil? || ENV['FINESSE_SIGNING_KEY'].empty?
