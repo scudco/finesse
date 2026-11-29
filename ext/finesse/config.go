@@ -5,10 +5,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // stringSlice implements flag.Value for repeated string flags.
@@ -44,7 +47,7 @@ func ParseConfig() Config {
 	var pollMS int
 	flag.IntVar(&cfg.Port, "port", 4000, "HTTP listen port")
 	flag.StringVar(&cfg.DBPath, "db-path", "storage/development_cable.sqlite3", "path to SolidCable SQLite database")
-	flag.StringVar(&cfg.DBURL, "db-url", "", "PostgreSQL connection URL or DSN (selects the PostgreSQL backend)")
+	flag.StringVar(&cfg.DBURL, "db-url", "", "PostgreSQL connection URL or DSN (selects the PostgreSQL backend); prefer the FINESSE_DB_URL env var, since other local users can read argv")
 	flag.StringVar(&cfg.TableName, "table-name", "solid_cable_messages", "SolidCable messages table name")
 	flag.IntVar(&pollMS, "poll-interval", 0, "database poll interval in milliseconds (default 10 for SQLite, 1000 for PostgreSQL)")
 	var allowOrigins stringSlice
@@ -54,6 +57,19 @@ func ParseConfig() Config {
 	flag.DurationVar(&cfg.DrainTimeout, "drain-timeout", 25*time.Second, "on SIGTERM, how long open streams may live before they are closed")
 	flag.Parse()
 	cfg.AllowOrigins = allowOrigins
+
+	// FINESSE_DB_URL keeps the DSN (and its password) out of argv, which any
+	// local user can read via ps or /proc/<pid>/cmdline. An explicit --db-url
+	// or --db-path on the command line wins over it.
+	explicit := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	if !explicit["db-url"] && !explicit["db-path"] {
+		cfg.DBURL = os.Getenv("FINESSE_DB_URL")
+	}
+	if err := validateDBURL(cfg.DBURL); err != nil {
+		log.Fatal(err)
+	}
+
 	if pollMS <= 0 {
 		if cfg.Postgres() {
 			pollMS = 1000 // NOTIFY delivers instantly; polling is only the safety net
@@ -91,6 +107,26 @@ func ParseConfig() Config {
 	}
 
 	return cfg
+}
+
+// validateDBURL parses a PostgreSQL connection string up front so a bad one
+// fails at startup with an error that never echoes it: pgx's parse errors
+// quote the string and redact the password only best-effort (an unbalanced
+// quote or an unquoted space leaves it visible). File errors (e.g. an
+// unreadable sslrootcert) hold only a path and are kept. Empty means SQLite.
+func validateDBURL(dsn string) error {
+	if dsn == "" {
+		return nil
+	}
+	_, err := pgx.ParseConfig(dsn)
+	if err == nil {
+		return nil
+	}
+	msg := "invalid PostgreSQL connection string in FINESSE_DB_URL or --db-url (not shown: it may contain a password)"
+	if pathErr := (*fs.PathError)(nil); errors.As(err, &pathErr) {
+		msg += ": " + pathErr.Error()
+	}
+	return errors.New(msg)
 }
 
 // parseSigningKeys decodes the union of a single hex key and a comma-separated

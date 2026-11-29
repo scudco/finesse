@@ -26,18 +26,16 @@ class TestExe < Minitest::Test
     refute_includes output, 'should_not_use'
   end
 
-  def test_exe_injects_db_url_for_postgres
-    output = run_shim_with_yaml(<<~YAML)
+  def test_exe_passes_postgres_dsn_in_env_not_argv
+    argv, env = run_shim_with_yaml(<<~YAML).lines(chomp: true)
       development:
-        cable:
-          adapter: postgresql
-          database: app_cable
-          host: localhost
-          username: app
+        cable: { adapter: postgresql, database: app_cable, host: localhost, username: app, password: hunter2 }
     YAML
 
-    assert_includes output, '--db-url dbname=app_cable host=localhost user=app'
-    refute_includes output, '--db-path'
+    assert_equal 'FINESSE_DB_URL=dbname=app_cable host=localhost user=app password=hunter2', env
+    refute_includes argv, 'hunter2'
+    refute_includes argv, '--db-url'
+    refute_includes argv, '--db-path'
   end
 
   def test_exe_does_not_override_explicit_db_url
@@ -52,6 +50,17 @@ class TestExe < Minitest::Test
     refute_includes output, 'should_not_use'
   end
 
+  def test_exe_does_not_override_env_db_url
+    output = run_shim_with_yaml(<<~YAML, env: { 'FINESSE_DB_URL' => 'dbname=custom' })
+      development:
+        cable:
+          database: storage/should_not_use.sqlite3
+    YAML
+
+    assert_includes output, 'FINESSE_DB_URL=dbname=custom'
+    refute_includes output, 'should_not_use'
+  end
+
   private
 
   def run_shim_with_db(db_path, *extra_args)
@@ -62,11 +71,12 @@ class TestExe < Minitest::Test
     YAML
   end
 
-  def run_shim_with_yaml(yaml, *extra_args)
+  # The fake binary prints its argv on the first line and FINESSE_DB_URL on the second.
+  def run_shim_with_yaml(yaml, *extra_args, env: {})
     Dir.mktmpdir do |dir|
       setup_test_dir(dir, yaml)
       output, status = Open3.capture2(
-        { 'FINESSE_SIGNING_KEY' => 'abc123' },
+        { 'FINESSE_SIGNING_KEY' => 'abc123', 'FINESSE_DB_URL' => nil }.merge(env),
         'ruby', File.join(dir, 'finesse'), *extra_args, chdir: dir
       )
 
@@ -86,7 +96,7 @@ class TestExe < Minitest::Test
     bin_dir = File.join(dir, 'exe', Finesse::Platforms.platform)
     FileUtils.mkdir_p(bin_dir)
     fake_bin = File.join(bin_dir, 'finesse')
-    File.write(fake_bin, "#!/bin/sh\necho \"$@\"\n")
+    File.write(fake_bin, "#!/bin/sh\necho \"$@\"\necho \"FINESSE_DB_URL=$FINESSE_DB_URL\"\n")
     FileUtils.chmod(0o755, fake_bin)
     fake_bin
   end
