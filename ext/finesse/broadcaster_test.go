@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"sync"
@@ -565,5 +567,237 @@ func waitFor(t *testing.T, cond func() bool) {
 			t.Fatal("condition not met in time")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// queryGate makes queries that bind a given channel name block until released.
+type queryGate struct {
+	mu      sync.Mutex
+	channel []byte
+	entered chan struct{}
+	release chan struct{}
+}
+
+// hold blocks every query on channel until release is called. entered
+// receives once per query that is held.
+func (g *queryGate) hold(channel string) (entered <-chan struct{}, release func()) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.channel = []byte(channel)
+	g.entered = make(chan struct{}, 16)
+	g.release = make(chan struct{})
+	rel := g.release
+	var once sync.Once
+	return g.entered, func() {
+		once.Do(func() {
+			g.mu.Lock()
+			g.channel = nil
+			g.mu.Unlock()
+			close(rel)
+		})
+	}
+}
+
+func (g *queryGate) wait(args []driver.NamedValue) {
+	g.mu.Lock()
+	held := false
+	for _, a := range args {
+		if v, ok := a.Value.([]byte); ok && g.channel != nil && string(v) == string(g.channel) {
+			held = true
+		}
+	}
+	entered, release := g.entered, g.release
+	g.mu.Unlock()
+	if held {
+		entered <- struct{}{}
+		<-release
+	}
+}
+
+type gatedConnector struct {
+	drv  driver.Driver
+	dsn  string
+	gate *queryGate
+}
+
+func (c gatedConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.drv.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return gatedConn{conn, c.gate}, nil
+}
+
+func (c gatedConnector) Driver() driver.Driver { return c.drv }
+
+// gatedConn passes everything to the SQLite connection; queries go through
+// the gate first.
+type gatedConn struct {
+	driver.Conn
+	gate *queryGate
+}
+
+func (c gatedConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.gate.wait(args)
+	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+}
+
+// setupGatedDB is setupFileDB with queries routed through gate.
+func setupGatedDB(t *testing.T, gate *queryGate) *sql.DB {
+	t.Helper()
+	probe, err := sql.Open("sqlite", "")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	drv := probe.Driver()
+	probe.Close()
+	dsn := "file:" + t.TempDir() + "/cable.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	db := sql.OpenDB(gatedConnector{drv: drv, dsn: dsn, gate: gate})
+	if _, err := db.Exec(`CREATE TABLE solid_cable_messages (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		channel TEXT NOT NULL,
+		payload TEXT NOT NULL
+	)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+// A slow query on one channel (seeding its new broadcaster, or replaying a
+// reconnect from the table) must not hold up subscribe, wake or unsubscribe
+// on other channels, nor a wake on the slow channel itself.
+func TestBroadcasterRegistry_SlowQueryDoesNotBlockOtherChannels(t *testing.T) {
+	gate := &queryGate{}
+	db := setupGatedDB(t, gate)
+	cfg := testConfig()
+	cfg.PollInterval = time.Hour // only wake() delivers
+	r := newBroadcasterRegistry(db, cfg)
+	defer r.stopAll()
+
+	fast, _ := r.subscribe("fast", -1)
+	defer r.unsubscribe("fast", fast)
+
+	payload, _ := json.Marshal("<div>fast</div>")
+	othersResponsive := func(t *testing.T, slow string) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			ch, _ := r.subscribe("other", -1) // creates and seeds a broadcaster
+			r.wake(slow)
+			_, err := db.Exec("INSERT INTO solid_cable_messages (channel, payload) VALUES (?, ?)", []byte("fast"), payload)
+			r.wake("fast")
+			r.unsubscribe("other", ch) // reaps it
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("insert: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("subscribe/wake/unsubscribe on other channels blocked behind %q's query", slow)
+		}
+		select {
+		case msgs := <-fast:
+			if len(msgs) != 1 || msgs[0].html != "<div>fast</div>" {
+				t.Fatalf("unexpected messages: %+v", msgs)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("wake on fast not delivered while %q's query hung", slow)
+		}
+	}
+
+	t.Run("seed", func(t *testing.T) {
+		entered, release := gate.hold("seeding")
+		defer release()
+		joined := make(chan chan []message, 2)
+		for range 2 { // the creator and a joiner that must wait for the seed
+			go func() {
+				ch, _ := r.subscribe("seeding", -1)
+				joined <- ch
+			}()
+		}
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("seed query never ran")
+		}
+		othersResponsive(t, "seeding")
+		select {
+		case <-joined:
+			t.Fatal("subscriber returned before its broadcaster was seeded")
+		default:
+		}
+
+		release()
+		a, b := <-joined, <-joined
+		r.mu.Lock()
+		bc := r.broadcasters["seeding"]
+		refs := bc.refs
+		r.mu.Unlock()
+		bc.mu.Lock()
+		clients := len(bc.clients)
+		bc.mu.Unlock()
+		if refs != 2 || clients != 2 {
+			t.Fatalf("concurrent creators split: refs=%d clients=%d, want 2 and 2", refs, clients)
+		}
+		r.unsubscribe("seeding", a)
+		r.unsubscribe("seeding", b)
+	})
+
+	t.Run("replay", func(t *testing.T) {
+		insertMessage(t, db, "replaying", "<div>old</div>")
+		ch, _ := r.subscribe("replaying", -1) // floor is now that row
+		defer r.unsubscribe("replaying", ch)
+
+		entered, release := gate.hold("replaying")
+		defer release()
+		replayed := make(chan []message, 1)
+		go func() {
+			ch2, catchup := r.subscribe("replaying", 0) // below floor: replays from the table
+			r.unsubscribe("replaying", ch2)
+			replayed <- catchup
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("replay query never ran")
+		}
+		othersResponsive(t, "replaying")
+
+		release()
+		if catchup := <-replayed; len(catchup) != 1 || catchup[0].html != "<div>old</div>" {
+			t.Fatalf("unexpected replay: %+v", catchup)
+		}
+	})
+}
+
+func TestFrontier_SettlesIDsSeenTTLAgo(t *testing.T) {
+	f := &frontier{ttl: 10 * time.Second}
+	t0 := time.Now()
+	if got := f.settled(t0); got != 0 {
+		t.Fatalf("settled with no samples = %d, want 0", got)
+	}
+	f.observe(t0, 10)
+	f.observe(t0.Add(5*time.Second), 20)
+	f.observe(t0.Add(6*time.Second), 15) // older snapshot from another poller: no news
+	f.observe(t0.Add(4*time.Second), 30) // raced a poller that recorded t0+5s: counts as seen at t0+5s
+	f.observe(t0.Add(8*time.Second), 40)
+	for _, c := range []struct {
+		after time.Duration
+		want  int64
+	}{
+		{9 * time.Second, 0},
+		{10 * time.Second, 10},
+		{14 * time.Second, 10},
+		{15 * time.Second, 30},
+		{17 * time.Second, 30},
+		{18 * time.Second, 40},
+		{time.Hour, 40},
+	} {
+		if got := f.settled(t0.Add(c.after)); got != c.want {
+			t.Errorf("settled at t0+%s = %d, want %d", c.after, got, c.want)
+		}
 	}
 }

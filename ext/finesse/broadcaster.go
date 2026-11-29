@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"sort"
 	"sync"
 	"time"
 )
@@ -20,8 +21,10 @@ const (
 	// PostgreSQL commit-order handling. Ids come from a sequence at INSERT
 	// time but rows become visible at COMMIT, so a row can show up after a
 	// higher id was already delivered. An id below the newest one that is
-	// missing from the table entirely is either still in flight or rolled
-	// back. We remember such ids for gapTTL and re-query them each poll.
+	// missing from the table entirely is still in flight, rolled back, or
+	// deleted (SolidCable trims old rows). We re-query such ids each poll
+	// until they are settled: allocated more than gapTTL ago, which the
+	// frontier proves once the table held a higher id gapTTL ago.
 	// ponytail: a transaction open longer than gapTTL, or holding an id more
 	// than gapWindow below the newest visible one, can still be missed. A
 	// per-row xid horizon would close that but lets any idle transaction in
@@ -41,6 +44,7 @@ type message struct {
 type broadcaster struct {
 	db        *sql.DB
 	channel   []byte
+	seedQ     string
 	pollQuery string
 	replayQ   string
 	postgres  bool
@@ -48,6 +52,10 @@ type broadcaster struct {
 	stopCh    chan struct{}
 	doneCh    chan struct{}
 	wakeCh    chan struct{} // notify-driven poll wakeup (postgres)
+
+	// Registry lifecycle, guarded by broadcasterRegistry.mu.
+	refs  int           // clients subscribed or still subscribing
+	ready chan struct{} // closed by start once latestID is seeded
 
 	mu       sync.Mutex
 	clients  map[chan []message]struct{}
@@ -57,13 +65,27 @@ type broadcaster struct {
 	// Reconnects from at or above it replay from memory, below it from the table.
 	floor int64
 
-	gaps map[int64]time.Time // postgres only; touched by the poll goroutine alone
+	// postgres only; touched by the poll goroutine alone
+	gaps     map[int64]struct{} // missing ids that may still commit
+	frontier *frontier          // shared by every broadcaster of a registry
 }
 
+// newBroadcaster returns a seeded, running broadcaster.
 func newBroadcaster(db *sql.DB, channel string, cfg Config) *broadcaster {
-	b := &broadcaster{
+	b := allocBroadcaster(db, channel, cfg, &frontier{ttl: gapTTL})
+	b.start(cfg)
+	return b
+}
+
+// allocBroadcaster builds a broadcaster without touching the database, so the
+// registry can publish it under its lock and seed it (start) outside.
+func allocBroadcaster(db *sql.DB, channel string, cfg Config, f *frontier) *broadcaster {
+	return &broadcaster{
 		db:      db,
 		channel: []byte(channel),
+		seedQ: bind(fmt.Sprintf(
+			"SELECT COALESCE(MAX(id), 0) FROM %s WHERE channel = ?",
+			cfg.TableName), cfg.Postgres()),
 		pollQuery: bind(fmt.Sprintf(
 			`SELECT id, payload FROM %s WHERE channel = ? AND id > ? ORDER BY id ASC`,
 			cfg.TableName), cfg.Postgres()),
@@ -71,28 +93,48 @@ func newBroadcaster(db *sql.DB, channel string, cfg Config) *broadcaster {
 			`SELECT id, payload FROM %s WHERE channel = ? AND id > ? AND id <= ? ORDER BY id DESC LIMIT ?`,
 			cfg.TableName), cfg.Postgres()),
 		postgres: cfg.Postgres(),
+		// One row per result kind, told apart by which columns are NULL:
+		//   (NULL, NULL, top)  the table's newest id, for the frontier
+		//   (id, payload, NULL) a row of this channel: new, or a pending gap
+		//   (id, NULL, NULL)    an id missing from the whole table in
+		//                       (lo, hi): lo is latestID, the settled id ($5)
+		//                       or hi - gapWindow, hi this channel's newest
+		// Missing from the whole table, not just this channel: other
+		// channels' rows share the sequence and are normal holes. The anti-join
+		// runs in PostgreSQL, so only the missing ids cross the wire.
 		pgQuery: fmt.Sprintf(`
 WITH new AS (
   SELECT id, payload FROM %[1]s WHERE channel = $1 AND (id > $2 OR id = ANY($3))
-), hi AS (
-  SELECT max(id) AS m FROM new WHERE id > $2
+), win AS (
+  SELECT GREATEST($2::bigint, $5::bigint, max(id) - $4::bigint) AS lo, max(id) AS hi FROM new WHERE id > $2
 )
-SELECT id, payload FROM new
+SELECT NULL::bigint AS id, NULL::bytea AS payload, (SELECT max(id) FROM %[1]s) AS top
 UNION ALL
-SELECT t.id, NULL::bytea FROM %[1]s t, hi WHERE t.id > GREATEST($2, hi.m - $4) AND t.id < hi.m
-ORDER BY id`, cfg.TableName),
-		stopCh:  make(chan struct{}),
-		doneCh:  make(chan struct{}),
-		wakeCh:  make(chan struct{}, 1),
-		clients: make(map[chan []message]struct{}),
-		gaps:    make(map[int64]time.Time),
+SELECT id, payload, NULL FROM new
+UNION ALL
+SELECT g, NULL, NULL FROM (
+  SELECT generate_series(lo + 1, hi - 1) AS g FROM win
+  EXCEPT
+  SELECT t.id FROM %[1]s t, win WHERE t.id > win.lo AND t.id < win.hi
+) missing
+ORDER BY id NULLS FIRST`, cfg.TableName),
+		stopCh:   make(chan struct{}),
+		doneCh:   make(chan struct{}),
+		wakeCh:   make(chan struct{}, 1),
+		ready:    make(chan struct{}),
+		clients:  make(map[chan []message]struct{}),
+		gaps:     make(map[int64]struct{}),
+		frontier: f,
 	}
-	// Seed latestID so fresh connections don't replay history.
-	query := bind(fmt.Sprintf("SELECT COALESCE(MAX(id), 0) FROM %s WHERE channel = ?", cfg.TableName), cfg.Postgres())
-	db.QueryRow(query, b.channel).Scan(&b.latestID)
+}
+
+// start seeds latestID so fresh connections don't replay history, starts the
+// poll loop and closes ready. Call it once.
+func (b *broadcaster) start(cfg Config) {
+	b.db.QueryRow(b.seedQ, b.channel).Scan(&b.latestID)
 	b.floor = b.latestID
 	go b.run(cfg)
-	return b
+	close(b.ready)
 }
 
 func (b *broadcaster) run(cfg Config) {
@@ -121,16 +163,10 @@ func (b *broadcaster) wake() {
 }
 
 func (b *broadcaster) poll() {
-	rows, err := b.query()
+	msgs, err := b.fetch()
 	if err != nil {
 		log.Printf("broadcaster query error: %v", err)
 		return
-	}
-	defer rows.Close()
-
-	msgs, present := scanMessages(rows)
-	if b.postgres {
-		b.trackGaps(msgs, present)
 	}
 	if len(msgs) == 0 {
 		return
@@ -157,21 +193,67 @@ func (b *broadcaster) poll() {
 	b.mu.Unlock()
 }
 
-func (b *broadcaster) query() (*sql.Rows, error) {
-	if !b.postgres {
-		return b.db.Query(b.pollQuery, b.channel, b.latestID)
+// fetch loads this channel's rows above latestID, oldest first (postgres:
+// plus pending gaps that have since committed).
+func (b *broadcaster) fetch() ([]message, error) {
+	if b.postgres {
+		return b.fetchPostgres()
 	}
-	pending := make([]int64, 0, len(b.gaps))
-	for id := range b.gaps {
-		pending = append(pending, id)
+	rows, err := b.db.Query(b.pollQuery, b.channel, b.latestID)
+	if err != nil {
+		return nil, err
 	}
-	return b.db.Query(b.pgQuery, b.channel, b.latestID, pending, int64(gapWindow))
+	defer rows.Close()
+	return scanMessages(rows), nil
 }
 
-// scanMessages decodes rows of (id, payload). Rows with a NULL payload only
-// report that an id exists; they come back in the second return value.
-func scanMessages(rows *sql.Rows) (msgs []message, present map[int64]bool) {
-	present = make(map[int64]bool)
+// fetchPostgres runs pgQuery and updates gaps: drops the settled ones and
+// the ones that arrived, adds the ids the query reports missing.
+func (b *broadcaster) fetchPostgres() ([]message, error) {
+	settled := b.frontier.settled(time.Now())
+	pending := make([]int64, 0, len(b.gaps))
+	for id := range b.gaps {
+		if id <= settled {
+			delete(b.gaps, id)
+		} else {
+			pending = append(pending, id)
+		}
+	}
+	rows, err := b.db.Query(b.pgQuery, b.channel, b.latestID, pending, int64(gapWindow), settled)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var msgs []message
+	for rows.Next() {
+		var id, top sql.NullInt64
+		var payload []byte
+		if err := rows.Scan(&id, &payload, &top); err != nil {
+			log.Printf("scan error: %v", err)
+			continue
+		}
+		switch {
+		case top.Valid:
+			b.frontier.observe(time.Now(), top.Int64)
+		case payload == nil:
+			b.gaps[id.Int64] = struct{}{}
+		default:
+			delete(b.gaps, id.Int64)
+			if m, ok := decodeMessage(id.Int64, payload); ok {
+				msgs = append(msgs, m)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("broadcaster rows error: %v", err)
+	}
+	return msgs, nil
+}
+
+// scanMessages decodes rows of (id, payload).
+func scanMessages(rows *sql.Rows) []message {
+	var msgs []message
 	for rows.Next() {
 		var id int64
 		var payload []byte
@@ -179,51 +261,78 @@ func scanMessages(rows *sql.Rows) (msgs []message, present map[int64]bool) {
 			log.Printf("scan error: %v", err)
 			continue
 		}
-		present[id] = true
-		if payload == nil {
-			continue
+		if m, ok := decodeMessage(id, payload); ok {
+			msgs = append(msgs, m)
 		}
-		html, err := extractTurboHTML(payload)
-		if err != nil {
-			log.Printf("payload parse error (id=%d): %v", id, err)
-			continue
-		}
-		msgs = append(msgs, message{id: id, html: html})
 	}
-	return msgs, present
+	return msgs
 }
 
-// trackGaps records ids that are missing between the previous latestID and
-// the newest row (present lists every id the query saw, any channel), clears
-// the ones that just arrived, and expires the ones that never will. Missing
-// from the whole table, not just this channel: other channels' rows share the
-// sequence and are normal holes.
-func (b *broadcaster) trackGaps(msgs []message, present map[int64]bool) {
-	now := time.Now()
-	for _, m := range msgs {
-		delete(b.gaps, m.id)
+func decodeMessage(id int64, payload []byte) (message, bool) {
+	html, err := extractTurboHTML(payload)
+	if err != nil {
+		log.Printf("payload parse error (id=%d): %v", id, err)
+		return message{}, false
 	}
-	if n := len(msgs); n > 0 && msgs[n-1].id > b.latestID {
-		hi := msgs[n-1].id
-		for id := max(b.latestID, hi-gapWindow) + 1; id < hi; id++ {
-			if _, ok := b.gaps[id]; !ok && !present[id] {
-				b.gaps[id] = now
-			}
+	return message{id: id, html: html}, true
+}
+
+// frontier records when the table's newest id was seen, so a missing id can
+// be declared settled (postgres): sequence ids are handed out in order, so if
+// the table already held a higher id gapTTL ago, the missing id was allocated
+// more than gapTTL ago. Its transaction has run past gapTTL, or it was rolled
+// back, or the row was committed and has since been deleted, which is what
+// SolidCable's trimming does to every old row. Shared by all broadcasters of
+// a registry, so a new or quiet channel benefits from its busy neighbours.
+type frontier struct {
+	ttl     time.Duration
+	mu      sync.Mutex
+	samples []frontierSample // ascending in at and top
+}
+
+type frontierSample struct {
+	at  time.Time // no earlier than the snapshot that saw top
+	top int64
+}
+
+// observe records that the table held id top no later than at.
+func (f *frontier) observe(at time.Time, top int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n := len(f.samples); n > 0 {
+		last := f.samples[n-1]
+		if top <= last.top {
+			return // an earlier sample already covers it
+		}
+		if at.Before(last.at) {
+			at = last.at // concurrent pollers: later is still a true bound
 		}
 	}
-	for id, since := range b.gaps {
-		if now.Sub(since) > gapTTL {
-			delete(b.gaps, id)
-		}
+	f.samples = append(f.samples, frontierSample{at: at, top: top})
+}
+
+// settled returns the highest id known to be allocated more than ttl before
+// now, or 0, and forgets samples that can no longer matter.
+func (f *frontier) settled(now time.Time) int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cutoff := now.Add(-f.ttl)
+	n := sort.Search(len(f.samples), func(i int) bool { return f.samples[i].at.After(cutoff) })
+	if n == 0 {
+		return 0
 	}
+	f.samples = f.samples[n-1:]
+	return f.samples[0].top
 }
 
 // subscribe registers a client and returns its channel plus every message
 // since lastID. If lastID is -1, uses the current latestID (fresh
 // connection). Rows above floor come from the buffer, rows at or below it
 // from the table, so a reaped broadcaster, a restart or a long disconnect
-// still replays. Everything runs under the lock, so no row can fall between
-// catch-up and live delivery, or arrive in both.
+// still replays. Everything runs under b.mu, so no row can fall between
+// catch-up and live delivery, or arrive in both. That holds this channel's
+// fan-out (and its other joiners) for the replay query; no other channel
+// waits on it.
 func (b *broadcaster) subscribe(lastID int64) (chan []message, []message) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -261,17 +370,18 @@ func (b *broadcaster) replay(lastID int64) []message {
 		return nil
 	}
 	defer rows.Close()
-	msgs, _ := scanMessages(rows)
+	msgs := scanMessages(rows)
 	slices.Reverse(msgs) // fetched newest first so the limit drops the oldest
 	return msgs
 }
 
-// unsubscribe removes a client and reports how many remain.
-func (b *broadcaster) unsubscribe(ch chan []message) int {
+// unsubscribe removes a client and reports whether it was registered.
+func (b *broadcaster) unsubscribe(ch chan []message) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	_, ok := b.clients[ch]
 	delete(b.clients, ch)
-	return len(b.clients)
+	return ok
 }
 
 func (b *broadcaster) stop() {
@@ -280,11 +390,26 @@ func (b *broadcaster) stop() {
 }
 
 // broadcasterRegistry is a registry of per-channel broadcasters.
+//
+// mu guards the map and each broadcaster's refs, and is never held across a
+// database query or while taking a broadcaster's mu, so a slow query on one
+// channel never delays another channel's subscribe, unsubscribe or wake.
+// Lifecycle invariants:
+//   - refs counts clients that are subscribed or inside subscribe. It goes up
+//     under mu before the client touches the broadcaster, so a broadcaster
+//     with a joiner in flight is never reaped.
+//   - Whoever creates a broadcaster publishes it unseeded, then seeds it
+//     outside mu; concurrent joiners wait on ready. A wake that lands before
+//     the poll loop starts stays queued in wakeCh.
+//   - Only the unsubscribe that takes refs to 0 while the broadcaster is
+//     still in the map removes and stops it; stopAll empties the map first,
+//     so each broadcaster is stopped exactly once.
 type broadcasterRegistry struct {
 	mu           sync.Mutex
 	broadcasters map[string]*broadcaster
 	db           *sql.DB
 	cfg          Config
+	frontier     *frontier
 }
 
 func newBroadcasterRegistry(db *sql.DB, cfg Config) *broadcasterRegistry {
@@ -292,6 +417,7 @@ func newBroadcasterRegistry(db *sql.DB, cfg Config) *broadcasterRegistry {
 		broadcasters: make(map[string]*broadcaster),
 		db:           db,
 		cfg:          cfg,
+		frontier:     &frontier{ttl: gapTTL},
 	}
 }
 
@@ -307,16 +433,21 @@ func (r *broadcasterRegistry) wake(channel string) {
 }
 
 // subscribe registers a client on the channel's broadcaster, creating it if
-// needed. Get-or-create and reaping both run under the registry lock, so a
-// joining client can never land on a stopped broadcaster.
+// needed.
 func (r *broadcasterRegistry) subscribe(channel string, lastID int64) (chan []message, []message) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	b, ok := r.broadcasters[channel]
 	if !ok {
-		b = newBroadcaster(r.db, channel, r.cfg)
+		b = allocBroadcaster(r.db, channel, r.cfg, r.frontier)
 		r.broadcasters[channel] = b
 	}
+	b.refs++
+	r.mu.Unlock()
+
+	if !ok {
+		b.start(r.cfg)
+	}
+	<-b.ready
 	return b.subscribe(lastID)
 }
 
@@ -326,30 +457,35 @@ func (r *broadcasterRegistry) subscribe(channel string, lastID int64) (chan []me
 // Fresh connections replay nothing; reconnects replay from the table.
 func (r *broadcasterRegistry) unsubscribe(channel string, ch chan []message) {
 	r.mu.Lock()
-	b, ok := r.broadcasters[channel]
-	if !ok {
-		// Already reaped by stopAll during shutdown.
-		r.mu.Unlock()
-		return
-	}
-	if b.unsubscribe(ch) > 0 {
-		r.mu.Unlock()
-		return
-	}
-	delete(r.broadcasters, channel)
+	b := r.broadcasters[channel]
 	r.mu.Unlock()
-	// Stop outside the lock: b is unreachable now, and stop() waits up to
-	// one poll interval for the goroutine to exit.
-	b.stop()
+	// ch holds a ref on b, so b cannot be reaped in between; only stopAll can
+	// take it out of the map, and then b (or a successor) does not know ch.
+	if b == nil || !b.unsubscribe(ch) {
+		return
+	}
+	r.mu.Lock()
+	b.refs--
+	reap := b.refs == 0 && r.broadcasters[channel] == b
+	if reap {
+		delete(r.broadcasters, channel)
+	}
+	r.mu.Unlock()
+	if reap {
+		// b is unreachable now; stop() waits for an in-flight poll to end.
+		b.stop()
+	}
 }
 
 func (r *broadcasterRegistry) stopAll() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, b := range r.broadcasters {
-		b.stop()
-	}
-	// Clear the map so a handler's deferred unsubscribe, racing shutdown,
+	bs := r.broadcasters
+	// A fresh map, so a handler's deferred unsubscribe, racing shutdown,
 	// cannot stop a broadcaster twice.
 	r.broadcasters = make(map[string]*broadcaster)
+	r.mu.Unlock()
+	for _, b := range bs {
+		<-b.ready // its creator may still be seeding it
+		b.stop()
+	}
 }
