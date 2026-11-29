@@ -156,6 +156,42 @@ func TestPostgres_OutOfOrderCommitDelivered(t *testing.T) {
 	}
 }
 
+// Rows SolidCable trimmed are missing ids too, but committed long ago: a
+// quiet channel's first row after them must not track them as in-flight gaps.
+func TestPostgres_TrimmedRowsAreNotGaps(t *testing.T) {
+	f := setupPostgres(t)
+	f.registry.frontier.ttl = 200 * time.Millisecond // stands in for gapTTL
+
+	quiet, _ := f.registry.subscribe("quiet", -1)
+	busy, _ := f.registry.subscribe("busy", -1)
+	defer f.registry.unsubscribe("busy", busy)
+	for range 20 {
+		if _, err := f.db.Exec(f.insertSQL(), []byte("busy"), []byte(`"<div>busy</div>"`)); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	recvMessages(t, busy, 20)
+	if _, err := f.db.Exec("DELETE FROM "+f.cfg.TableName+" WHERE channel = $1", []byte("busy")); err != nil {
+		t.Fatalf("trim: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond) // the trimmed ids are now older than ttl
+
+	if _, err := f.db.Exec(f.insertSQL(), []byte("quiet"), []byte(`"<div>quiet</div>"`)); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	if got := recvMessages(t, quiet, 1); got[0].html != "<div>quiet</div>" || got[0].late {
+		t.Fatalf("unexpected delivery: %+v", got)
+	}
+
+	f.registry.mu.Lock()
+	b := f.registry.broadcasters["quiet"]
+	f.registry.mu.Unlock()
+	f.registry.unsubscribe("quiet", quiet) // reaps and stops b, so its gaps are ours to read
+	if len(b.gaps) != 0 {
+		t.Fatalf("trimmed ids tracked as gaps: %v", b.gaps)
+	}
+}
+
 // recvMessages collects n messages from ch, failing if they do not arrive.
 func recvMessages(t *testing.T, ch chan []message, n int) []message {
 	t.Helper()
