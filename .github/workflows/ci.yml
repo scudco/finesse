@@ -13,6 +13,24 @@ jobs:
   test:
     runs-on: ubuntu-latest
 
+    # PostgreSQL 14 is the minimum supported version (CREATE OR REPLACE
+    # TRIGGER). Runs the TestPostgres_* end-to-end tests, which skip without
+    # FINESSE_TEST_PG_URL. The password is a throwaway value for this container.
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_USER: finesse
+          POSTGRES_PASSWORD: finesse
+          POSTGRES_DB: finesse_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U finesse -d finesse_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - uses: actions/checkout@v7
 
@@ -27,4 +45,6 @@ jobs:
           bundler-cache: true
 
       - name: Run tests and lint
+        env:
+          FINESSE_TEST_PG_URL: postgres://finesse:finesse@localhost:5432/finesse_test?sslmode=disable
         run: bundle exec rake ci
