@@ -207,15 +207,23 @@ func extractTurboHTML(payload []byte) (string, error) {
 }
 
 // writeSSEEvent writes one SSE event. Multi-line data is handled per spec:
-// each newline becomes a new "data:" line. A late message (committed after a
-// higher id was sent) goes out without an id: per the spec an event with no id
-// field leaves the client's last event ID alone, so it stays at the highest id
-// and a reconnect does not replay rows the client already has.
+// each line becomes its own "data:" line. The spec ends a line at CRLF, LF,
+// or a bare CR, so CRLF and CR are first normalized to LF; splitting on LF
+// alone would let a CR in the HTML start a new line that the client parses as
+// a field ("retry:", "id:", "event:") or, doubled, as the end of the event.
+// The HTML parser already turns CRLF and CR into LF, so this changes nothing
+// the page sees.
+// A late message (committed after a higher id was sent) goes out without an
+// id: per the spec an event with no id field leaves the client's last event
+// ID alone, so it stays at the highest id and a reconnect does not replay
+// rows the client already has.
+// https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream
 func writeSSEEvent(w http.ResponseWriter, m message) {
 	if !m.late {
 		fmt.Fprintf(w, "id: %d\n", m.id)
 	}
-	for _, line := range strings.Split(m.html, "\n") {
+	html := strings.ReplaceAll(strings.ReplaceAll(m.html, "\r\n", "\n"), "\r", "\n")
+	for _, line := range strings.Split(html, "\n") {
 		fmt.Fprintf(w, "data: %s\n", line)
 	}
 	fmt.Fprintln(w) // blank line terminates the event

@@ -109,3 +109,18 @@ func TestDrain_SecondSignalAborts(t *testing.T) {
 		t.Fatal("abort did not return promptly")
 	}
 }
+
+// Header reads are bounded (Slowloris), but nothing may bound a running
+// request: a ReadTimeout or WriteTimeout would end every SSE stream at that age.
+func TestNewServer_Timeouts(t *testing.T) {
+	srv := newServer("127.0.0.1:0", http.NotFoundHandler())
+	if srv.ReadHeaderTimeout != 10*time.Second {
+		t.Errorf("ReadHeaderTimeout = %s, want 10s", srv.ReadHeaderTimeout)
+	}
+	if srv.IdleTimeout != 120*time.Second {
+		t.Errorf("IdleTimeout = %s, want 120s", srv.IdleTimeout)
+	}
+	if srv.ReadTimeout != 0 || srv.WriteTimeout != 0 {
+		t.Errorf("ReadTimeout = %s, WriteTimeout = %s; both must be 0 so streams are not cut", srv.ReadTimeout, srv.WriteTimeout)
+	}
+}

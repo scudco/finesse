@@ -158,6 +158,35 @@ func TestWriteSSEEvent_Multiline(t *testing.T) {
 	}
 }
 
+// A CR in the HTML must not end a line on the wire: the SSE parser treats CR,
+// LF, and CRLF alike, so a bare CR would let the payload inject a field or end
+// the event early. Every line of the frame must be a data: line.
+func TestWriteSSEEvent_CarriageReturns(t *testing.T) {
+	tests := []struct {
+		name, html, want string
+	}{
+		{"bare CR", "a\rb", "id: 1\ndata: a\ndata: b\n\n"},
+		{"CRLF", "a\r\nb", "id: 1\ndata: a\ndata: b\n\n"},
+		{"CRCR does not end the event", "a\r\rb", "id: 1\ndata: a\ndata: \ndata: b\n\n"},
+		{"retry directive", "a\rretry: 1\rb", "id: 1\ndata: a\ndata: retry: 1\ndata: b\n\n"},
+		{"id directive", "a\rid: x", "id: 1\ndata: a\ndata: id: x\n\n"},
+		{"event directive", "\revent: x\r", "id: 1\ndata: \ndata: event: x\ndata: \n\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			writeSSEEvent(w, message{id: 1, html: tt.html})
+			got := w.Body.String()
+			if got != tt.want {
+				t.Fatalf("expected %q, got %q", tt.want, got)
+			}
+			if bytes.ContainsRune(w.Body.Bytes(), '\r') {
+				t.Fatalf("frame contains CR: %q", got)
+			}
+		})
+	}
+}
+
 func TestMatchOrigin(t *testing.T) {
 	allowed := []string{"http://localhost:3000", "https://example.com"}
 

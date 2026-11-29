@@ -350,7 +350,7 @@ Set `FINESSE_IN_PUMA=1` in development and leave it unset in production.
 
 #### Kamal accessory (no Rails in the container)
 
-The role above boots your Rails image to run Finesse. If you want Finesse deployed on its own, run the published image as a Kamal [accessory](https://kamal-deploy.org/docs/configuration/accessories/). The image is a static Go binary on `scratch`: no Ruby, no Rails, and no key derivation at boot. It listens on `0.0.0.0:4000` and takes the same flags as the binary.
+The role above boots your Rails image to run Finesse. If you want Finesse deployed on its own, run the published image as a Kamal [accessory](https://kamal-deploy.org/docs/configuration/accessories/). The image is a static Go binary on `scratch`: no Ruby, no Rails, and no key derivation at boot. It listens on `0.0.0.0:4000`, takes the same flags as the binary, and runs as the unprivileged user `65532:65532`, not root.
 
 Accessories support the same `proxy:` block as roles. Kamal's accessory docs say "You can run your accessory behind the Kamal proxy" ([Accessories, Proxy](https://kamal-deploy.org/docs/configuration/accessories/#proxy)), and Kamal's source runs `kamal-proxy deploy` for any accessory with a `proxy` key when it boots or starts ([`lib/kamal/cli/accessory.rb`](https://github.com/basecamp/kamal/blob/main/lib/kamal/cli/accessory.rb), checked against Kamal 2.12). So kamal-proxy routes and terminates TLS for Finesse the same way it does for the web role.
 
@@ -367,6 +367,7 @@ accessories:
       - "yourapp_storage:/rails/storage"
     options:
       stop-timeout: 30
+      user: "1000:1000" # SQLite only: the UID:GID your Rails container runs as
     proxy:
       ssl: true
       host: sse.yourapp.com
@@ -388,6 +389,8 @@ FINESSE_SIGNING_KEY=$(RAILS_ENV=production bin/rails finesse:signing_key)
 **Origins.** `--allow-origin` goes in `cmd`. Repeat it for each origin.
 
 **SQLite.** Finesse reads the same file Rails writes, so the accessory needs the same storage as the web container, on the same host. Kamal's default Rails `deploy.yml` mounts a named volume for this (`"yourapp_storage:/rails/storage"`). Mount the same volume in the accessory, as above, and point `--db-path` at the cable database inside it. The `host:` must be a server that also runs `web`.
+
+Run the container as the same user as Rails. Finesse never writes rows, but SQLite in WAL mode makes a reader open the `-wal` and `-shm` files beside the database, and create them when Rails has none open. A file Finesse creates belongs to Finesse's UID, so if that UID differs from Rails', Rails cannot write it. Running as the default `65532` user, Finesse also cannot create those files in a volume Rails owns, and fails with `attempt to write a readonly database`. The Dockerfile Rails generates runs as `1000:1000` and owns `storage/`, so the example sets `user: "1000:1000"` in `options`, which Kamal passes to `docker run --user`. Use your app's UID:GID if it differs; outside Kamal, pass `--user` to `docker run` (or `runAsUser`/`runAsGroup` in Kubernetes). PostgreSQL needs none of this, so drop `user` along with the volume.
 
 **PostgreSQL.** There is no file to share. Drop the volume and `--db-path`, and pass the connection string as a `FINESSE_DB_URL` secret, or as `--db-url` in `cmd`. The Go driver (pgx) fills anything missing from the connection string from the standard `PG*` environment variables ([pgx `ParseConfig`](https://pkg.go.dev/github.com/jackc/pgx/v5/pgconn#ParseConfig)), so with `--db-url` keep the password out of `deploy.yml` and the process list by sending it as a secret:
 
