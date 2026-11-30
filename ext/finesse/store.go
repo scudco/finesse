@@ -19,22 +19,40 @@ import (
 // so the 8000-byte NOTIFY limit cannot apply.
 const notifyChannel = "finesse_messages"
 
-// Connection pool bounds. Who uses the pool: each broadcaster's poll
-// goroutine runs one query at a time and holds its connection only while it
-// scans the rows (database/sql releases it when Next returns false, before
-// poll takes b.mu). The seed query in newBroadcaster and replay run under the
-// registry lock, so subscribes add at most one more. Peak demand is therefore
-// active channels + 1 short queries. No caller holds a pooled connection
-// while waiting for a lock or a second connection, so a full pool only queues
-// callers until a poll finishes; it cannot deadlock. The pg_notify listener
-// and setupNotify use their own pgx connections, outside this pool.
+// Connection pool bounds. Only broadcasters use the pool, and every query
+// holds its connection just until its rows are read (database/sql releases it
+// when Next returns false). Per channel there are two users:
+//   - the poll loop, one query at a time: the seed (run by the subscribe that
+//     creates the broadcaster before the loop starts, retried by poll if it
+//     failed), then each poll.
+//   - replay, run by a joiner under the channel's b.mu, so one at a time.
+//
+// The registry lock is never held across a query, so channels don't queue
+// behind each other: peak demand is two queries per active channel, reached
+// when a reconnect storm (a deploy or restart) seeds and replays many
+// channels at once. Past the cap, callers queue for a free connection. That
+// cannot deadlock: no goroutine holds two connections, and none holds one
+// while waiting for a lock that a connection-waiter might hold. The only lock
+// held while waiting for a connection is b.mu (replay); poll and seed read
+// their rows and release the connection before taking b.mu, and the
+// frontier's lock, taken while poll scans, is a leaf never held across a
+// query. queryTimeout bounds each query including its wait for a connection,
+// so a query stuck on a dead peer hands its connection back in time and a
+// long queue surfaces as timeouts, not a hang: a timed-out seed or poll is
+// retried on the next tick or wake; a timed-out replay is logged and the
+// joiner gets only the buffered rows. The pg_notify listener and setupNotify
+// use their own pgx connections, outside this pool.
 const (
 	// PostgreSQL: every connection is a backend process counted against
 	// max_connections (default 100), which Rails' Puma, job and cable pools
 	// share. Polls are single indexed queries every PollInterval (1s by
 	// default; NOTIFY wakeups between), so 100 busy channels keep well under
-	// one connection busy on average; 10 absorbs notify bursts. Total from
-	// Finesse: at most 10 pooled + 1 LISTEN connection.
+	// one connection busy on average. Seeds and replays are single indexed
+	// queries too (a replay reads at most replayLimit rows), so 10 absorbs
+	// notify bursts and reconnect storms: a storm needing more than 10 at
+	// once queues and drains in turn, each query, wait included, bounded by
+	// queryTimeout. Total from Finesse: at most 10 pooled + 1 LISTEN
+	// connection (setupNotify's connection closes before the server starts).
 	pgMaxConns = 10
 	// Recycle connections so a failover, DNS change or pooler rebalance is
 	// picked up, and close idle ones so quiet periods give slots back.
